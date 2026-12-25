@@ -60,6 +60,8 @@
   var scanEach = false;
   var yoloConf = 0.25;
   var pickRunning = false;
+  var effectorByPort = {};       // port -> id of the end effector picked for it
+  var openFirstByEffector = {};  // end effector id -> true: open, then go; false: go, then open
 
   function clampLift(v) {
     if (!isFinite(v)) return null;
@@ -72,7 +74,9 @@
     ExtensionAPI.setData('cv-pick', 'pickSettings', {
       liftHeight: liftHeight,
       scanEach: scanEach,
-      yoloConf: yoloConf
+      yoloConf: yoloConf,
+      effectorByPort: effectorByPort,
+      openFirstByEffector: openFirstByEffector
     });
   }
 
@@ -108,6 +112,8 @@
           yoloConf = yc;
         }
       }
+      if (s.effectorByPort) effectorByPort = s.effectorByPort;
+      if (s.openFirstByEffector) openFirstByEffector = s.openFirstByEffector;
     }
     if (liftInput) liftInput.value = String(liftHeight);
     if (yoloConfInput) yoloConfInput.value = String(yoloConf);
@@ -181,7 +187,6 @@
 
   var jogStep = 5;
   var jogBusy = false;
-  var pumpOn  = false;
   var selectedPort = ExtensionAPI.getData('cv-pick', 'selectedPort') || null;
   var robotSelect  = document.getElementById('cvpick-robot-select');
   var robotRefresh = document.getElementById('cvpick-robot-refresh');
@@ -199,6 +204,7 @@
 
   function loadRobots() {
     ExtensionAPI.getDevices().then(function (data) {
+      if (pickRunning) return;   // the running pick keeps its arm
       if (!data.success || !data.ports) return;
       var prev = selectedPort || robotSelect.value;
       robotSelect.innerHTML = '<option value="">-- select a robot --</option>';
@@ -216,12 +222,14 @@
       }
       selectedPort = robotSelect.value || null;
       if (selectedPort) ExtensionAPI.setData('cv-pick', 'selectedPort', selectedPort);
+      loadEffectors();
     }).catch(function () {});
   }
 
   robotSelect.addEventListener('change', function () {
     selectedPort = robotSelect.value || null;
     ExtensionAPI.setData('cv-pick', 'selectedPort', selectedPort);
+    loadEffectors();
   });
   robotRefresh.addEventListener('click', loadRobots);
   loadRobots();
@@ -301,24 +309,191 @@
     });
   }
 
-  // Suction buttons — use /cmd/pump
-  var pumpOnBtn  = document.getElementById('cvpick-pump-on');
-  var pumpOffBtn = document.getElementById('cvpick-pump-off');
-  pumpOnBtn.addEventListener('click', function () {
-    if (!requirePort()) return;
-    cmdPump(1);
-    pumpOn = true;
-    pumpOnBtn.classList.add('pump-active');
-    pumpOffBtn.classList.remove('pump-active');
+  // ---- end effector -------------------------------------------------------
+  // StudioX knows which tools an arm takes and what to send for each action
+  // (ExtensionAPI.getEffectors / setEffector), so no pump or gripper command
+  // is sent from here.
+
+  var UPDATE_STUDIOX = 'Update StudioX to control the end effector';
+  var EFFECTOR_ERRORS = {
+    notConnected: 'The robotic arm is not connected',
+    homing: 'The robotic arm is homing. Try again when it is done',
+    unknownEffector: 'This robotic arm does not take that end effector'
+  };
+
+  var effectorSelect  = document.getElementById('cvpick-effector-select');
+  var effectorNote    = document.getElementById('cvpick-effector-note');
+  var effectorActions = document.getElementById('cvpick-effector-actions');
+  var openFirstBtn    = document.getElementById('cvpick-order-open-first');
+  var goFirstBtn      = document.getElementById('cvpick-order-go-first');
+
+  var effectors = [];         // what getEffectors() answered for effectorsPort
+  var effectorsPort = null;
+  var effectorsError = false;
+  var effectorRequest = 0;    // only the last request's answer counts
+  var shownAction = null;     // the last action the selected tool did from here
+
+  function hasEffectorApi() {
+    return typeof ExtensionAPI.getEffectors === 'function' &&
+           typeof ExtensionAPI.setEffector === 'function';
+  }
+
+  function currentEffector() {
+    if (!selectedPort || effectorsPort !== selectedPort) return null;
+    var id = effectorByPort[selectedPort];
+    return effectors.filter(function (e) { return e.id === id; })[0] || null;
+  }
+
+  /**
+   * The actions a tool picks with, or null when it has none. A gripper opens,
+   * then grips by closing; a suction cup holds the object once it sucks.
+   */
+  function pickActions(effector) {
+    function has(action) { return effector.actions.indexOf(action) !== -1; }
+    if (has('open') && has('close')) return { open: 'open', grip: 'close', release: 'open' };
+    if (has('suction')) return { open: 'suction', grip: null, release: 'off' };
+    return null;
+  }
+
+  /** Whether a tool opens before it goes to the object: unless set, only grippers do. */
+  function opensFirst(effector, actions) {
+    var saved = openFirstByEffector[effector.id];
+    return saved == null ? !!actions.grip : !!saved;
+  }
+
+  function capitalize(word) {
+    return word.charAt(0).toUpperCase() + word.slice(1);
+  }
+
+  /** Make a tool do an action. Throws an error to show when it did not. */
+  async function runEffector(port, id, action) {
+    if (!hasEffectorApi()) throw new Error(UPDATE_STUDIOX);
+    var reply;
+    try {
+      reply = await ExtensionAPI.setEffector(port, id, action);
+    } catch (e) {
+      throw new Error('Cannot reach the StudioX server');
+    }
+    if (!reply || !reply.success) {
+      throw new Error((reply && (EFFECTOR_ERRORS[reply.code] || reply.error)) || 'The end effector did not respond');
+    }
+    var effector = currentEffector();
+    if (port === selectedPort && effector && effector.id === id) {
+      shownAction = action === 'off' ? null : action;
+      updateEffectorUI();
+    }
+  }
+
+  function effectorNoteText(effector) {
+    if (!hasEffectorApi()) return UPDATE_STUDIOX + '.';
+    if (!selectedPort || effectorsPort !== selectedPort) return '';
+    if (effectorsError) return 'Cannot read the end effectors. Press refresh to try again.';
+    if (!effectors.length) return 'No end effectors found. Connect the robotic arm, then press refresh.';
+    if (effector && !effector.sendsCommand) return 'Shown in World only. The real arm is not sent anything for it.';
+    return '';
+  }
+
+  /** Everything but the lists: what is enabled, active and noted. */
+  function updateEffectorUI() {
+    var effector = currentEffector();
+    var actions = effector && pickActions(effector);
+    effectorSelect.disabled = pickRunning || effectorsPort !== selectedPort || !effectors.length;
+    Array.prototype.forEach.call(effectorActions.children, function (btn) {
+      btn.disabled = pickRunning;
+      btn.classList.toggle('active', btn.getAttribute('data-action') === shownAction);
+    });
+
+    var note = effectorNoteText(effector);
+    effectorNote.textContent = note;
+    effectorNote.hidden = !note;
+
+    var open = actions ? actions.open : 'open';
+    var first = actions ? opensFirst(effector, actions) : null;
+    openFirstBtn.textContent = capitalize(open) + ', then go';
+    goFirstBtn.textContent = 'Go, then ' + open;
+    openFirstBtn.title = actions && !actions.grip
+      ? 'Start suction above the object, then move down to it'
+      : 'Open above the object, move down to it, then close';
+    goFirstBtn.title = actions && !actions.grip
+      ? 'Move down to the object, then start suction'
+      : 'Move down closed, open at the object, then close';
+    openFirstBtn.classList.toggle('active', first === true);
+    goFirstBtn.classList.toggle('active', first === false);
+    openFirstBtn.disabled = goFirstBtn.disabled = pickRunning || !actions;
+  }
+
+  /** One button for each action the selected tool takes. */
+  function fillEffectorActions() {
+    var effector = currentEffector();
+    shownAction = null;
+    effectorActions.innerHTML = '';
+    (effector ? effector.actions : []).forEach(function (action) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cvpick-btn-secondary cvpick-effector-btn';
+      btn.setAttribute('data-action', action);
+      btn.textContent = capitalize(action);
+      btn.addEventListener('click', function () {
+        runEffector(selectedPort, effector.id, action).catch(function (e) {
+          ExtensionAPI.showNotification(e.message, 'error');
+        });
+      });
+      effectorActions.appendChild(btn);
+    });
+    updateEffectorUI();
+  }
+
+  function fillEffectors() {
+    effectorSelect.innerHTML = '<option value="">-- select an end effector --</option>';
+    (effectorsPort === selectedPort ? effectors : []).forEach(function (e) {
+      var opt = document.createElement('option');
+      opt.value = e.id;
+      opt.textContent = e.name;
+      effectorSelect.appendChild(opt);
+    });
+    var effector = currentEffector();
+    effectorSelect.value = effector ? effector.id : '';
+    fillEffectorActions();
+  }
+
+  /** Ask which tools the selected arm takes. */
+  async function loadEffectors() {
+    var port = selectedPort;
+    var request = ++effectorRequest;
+    if (port !== effectorsPort) fillEffectors();   // not the last arm's tools meanwhile
+    if (!port || !hasEffectorApi()) return;
+    var list = [];
+    var failed = false;
+    try {
+      list = await ExtensionAPI.getEffectors(port);
+    } catch (e) {
+      failed = true;
+    }
+    if (request !== effectorRequest || pickRunning) return;
+    var same = port === effectorsPort && JSON.stringify(list) === JSON.stringify(effectors);
+    effectors = list;
+    effectorsPort = port;
+    effectorsError = failed;
+    if (same) updateEffectorUI(); else fillEffectors();
+  }
+
+  effectorSelect.addEventListener('change', function () {
+    effectorByPort[selectedPort] = effectorSelect.value;
+    savePickSettings();
+    fillEffectorActions();
   });
-  pumpOffBtn.addEventListener('click', function () {
-    if (!requirePort()) return;
-    cmdPump(0);
-    pumpOn = false;
-    pumpOffBtn.classList.add('pump-active');
-    pumpOnBtn.classList.remove('pump-active');
-    setTimeout(function () { pumpOffBtn.classList.remove('pump-active'); }, 300);
-  });
+
+  function setOpenFirst(on) {
+    var effector = currentEffector();
+    if (!effector) return;
+    openFirstByEffector[effector.id] = on;
+    savePickSettings();
+    updateEffectorUI();
+  }
+  openFirstBtn.addEventListener('click', function () { setOpenFirst(true); });
+  goFirstBtn.addEventListener('click', function () { setOpenFirst(false); });
+
+  updateEffectorUI();
 
   // ---- ROI state & interaction ------------------------------------------
 
@@ -1780,6 +1955,10 @@
 
   var dropPosition = null;   // {x, y, z}
   var pickAborted  = false;
+  var pickTool     = null;   // what the running pick grips with, see requirePickTool()
+
+  var OPEN_WAIT_MS = 300;    // for the tool to open, close empty, or let go
+  var GRIP_WAIT_MS = 500;    // for it to hold the object before the lift
 
   function updatePickUI() {
     dropPosEl.textContent = dropPosition ? fmtRobot(dropPosition) : '\u2014';
@@ -1793,6 +1972,8 @@
     if (yoloConfInput) yoloConfInput.disabled = pickRunning;
     if (scanOnceBtn) scanOnceBtn.disabled = pickRunning;
     if (scanEachBtn) scanEachBtn.disabled = pickRunning;
+    robotSelect.disabled = pickRunning;
+    updateEffectorUI();
     updateCalibUI();
   }
 
@@ -1880,12 +2061,26 @@
     });
   }
 
-  function cmdPump(mode) {
-    return fetch(_serverUrl + '/cmd/pump', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(withPort({ mode: mode }))
-    });
+  /** The selected tool and how it picks, or null after saying what is missing. */
+  function requirePickTool() {
+    var effector = currentEffector();
+    var actions = effector && pickActions(effector);
+    if (!actions) {
+      ExtensionAPI.showNotification(
+        !hasEffectorApi() ? UPDATE_STUDIOX
+          : effector ? 'This end effector cannot pick objects' : 'Select an end effector first',
+        'error');
+      return null;
+    }
+    return {
+      port: selectedPort, id: effector.id,
+      open: actions.open, grip: actions.grip, release: actions.release,
+      openFirst: opensFirst(effector, actions)
+    };
+  }
+
+  function runPickTool(action) {
+    return runEffector(pickTool.port, pickTool.id, action);
   }
 
   async function waitIdle(timeoutMs) {
@@ -1939,13 +2134,26 @@
     await waitIdle();
     if (pickAborted) return;
 
-    await cmdPump(1);
-    await sleep(300);
+    // Open above the object, or go down with the gripper closed (the last drop left it open)
+    var before = pickTool.openFirst ? pickTool.open : pickTool.grip;
+    if (before) {
+      await runPickTool(before);
+      await sleep(OPEN_WAIT_MS);
+      if (pickAborted) return;
+    }
 
     await cmdMove(t.x, t.y, t.z);
     await waitIdle();
     if (pickAborted) return;
-    await sleep(200);
+
+    if (!pickTool.openFirst) {
+      await runPickTool(pickTool.open);
+      await sleep(OPEN_WAIT_MS);
+      if (pickAborted) return;
+    }
+    if (pickTool.grip) await runPickTool(pickTool.grip);
+    await sleep(GRIP_WAIT_MS);
+    if (pickAborted) return;
 
     await cmdMove(t.x, t.y, t.z + dz);
     await waitIdle();
@@ -1960,14 +2168,26 @@
     await waitIdle();
     if (pickAborted) return;
 
-    await cmdPump(0);
-    await sleep(300);
+    await runPickTool(pickTool.release);
+    await sleep(OPEN_WAIT_MS);
 
     await cmdMove(d.x, d.y, d.z + dz);
     await waitIdle();
   }
 
-  function finishPick(picked, total, groupName, aborted) {
+  /** Switch the tool off and end the pick; `error` is what stopped it, if anything did. */
+  async function endPick(picked, total, groupName, error) {
+    if (!pickAborted) {   // Stop has already switched it off
+      try {
+        await runPickTool('off');
+      } catch (e) {
+        error = error || e;
+      }
+    }
+    finishPick(picked, total, groupName, pickAborted, error);
+  }
+
+  function finishPick(picked, total, groupName, aborted, error) {
     pickRunning = false;
     pickStopBtn.disabled = true;
     updatePickUI();
@@ -1975,6 +2195,11 @@
     if (aborted) {
       setProgress('Stopped (' + picked + (total ? '/' + total : '') + ' picked)');
       ExtensionAPI.showNotification('Pick sequence stopped', 'info');
+      return;
+    }
+    if (error) {
+      setProgress('Stopped (' + picked + (total ? '/' + total : '') + ' picked): ' + error.message);
+      ExtensionAPI.showNotification('Pick stopped: ' + error.message, 'error');
       return;
     }
     var label = groupName || 'objects';
@@ -1988,73 +2213,82 @@
   }
 
   async function runPickSequence(targets) {
+    pickTool = requirePickTool();
+    if (!pickTool) { setProgress(''); return; }
     pickRunning = true;
     pickAborted = false;
     updatePickUI();
     pickStopBtn.disabled = false;
 
     var picked = 0;
-    for (var j = 0; j < targets.length; j++) {
-      if (pickAborted) break;
-      await pickOneObject(targets[j], j + 1, targets.length);
-      if (pickAborted) break;
-      picked += 1;
+    var error = null;
+    try {
+      for (var j = 0; j < targets.length; j++) {
+        if (pickAborted) break;
+        await pickOneObject(targets[j], j + 1, targets.length);
+        if (pickAborted) break;
+        picked += 1;
+      }
+    } catch (e) {
+      error = e;
     }
 
-    await cmdPump(0);
     var groupName = targets[0] && targets.every(function (t) { return t.name === targets[0].name; })
       ? targets[0].name : null;
-    finishPick(picked, targets.length, groupName, pickAborted);
+    await endPick(picked, targets.length, groupName, error);
   }
 
   async function runPickRetake(groupName) {
+    pickTool = requirePickTool();
+    if (!pickTool) { setProgress(''); return; }
     pickRunning = true;
     pickAborted = false;
     updatePickUI();
     pickStopBtn.disabled = false;
 
     var picked = 0;
-    while (!pickAborted) {
-      setProgress(picked === 0 ? 'Detecting objects...' : 'Scanning for next object...');
-      if (picked > 0) await sleep(600);
-      var dets = await fetchPickDetections(groupName);
-      if (!dets.length) {
-        if (picked === 0) {
-          pickRunning = false;
-          pickStopBtn.disabled = true;
-          updatePickUI();
-          setProgress('');
-          ExtensionAPI.showNotification(
-            groupName
-              ? ('No "' + groupName + '" objects detected. Switch to Detect mode and ensure they are visible.')
-              : 'No objects detected. Switch to Detect mode and ensure items are visible.',
-            'error');
-          return;
+    var error = null;
+    try {
+      while (!pickAborted) {
+        setProgress(picked === 0 ? 'Detecting objects...' : 'Scanning for next object...');
+        if (picked > 0) await sleep(600);
+        var dets = await fetchPickDetections(groupName);
+        if (!dets.length) {
+          if (picked === 0) {
+            pickRunning = false;
+            pickStopBtn.disabled = true;
+            updatePickUI();
+            setProgress('');
+            ExtensionAPI.showNotification(
+              groupName
+                ? ('No "' + groupName + '" objects detected. Switch to Detect mode and ensure they are visible.')
+                : 'No objects detected. Switch to Detect mode and ensure items are visible.',
+              'error');
+            return;
+          }
+          break;
         }
-        break;
-      }
-      var targets = await detectionsToTargets([dets[0]]);
-      if (!targets.length) {
-        if (picked === 0) {
-          pickRunning = false;
-          pickStopBtn.disabled = true;
-          updatePickUI();
-          setProgress('');
-          ExtensionAPI.showNotification('Could not convert positions — check calibration', 'error');
-          return;
+        var targets = await detectionsToTargets([dets[0]]);
+        if (!targets.length) {
+          if (picked === 0) {
+            pickRunning = false;
+            pickStopBtn.disabled = true;
+            updatePickUI();
+            setProgress('');
+            ExtensionAPI.showNotification('Could not convert positions — check calibration', 'error');
+            return;
+          }
+          break;
         }
-        break;
+        await pickOneObject(targets[0], picked + 1, null);
+        if (pickAborted) break;
+        picked += 1;
       }
-      picked += 1;
-      await pickOneObject(targets[0], picked, null);
-      if (pickAborted) {
-        picked -= 1;
-        break;
-      }
+    } catch (e) {
+      error = e;
     }
 
-    await cmdPump(0);
-    finishPick(picked, 0, groupName || null, pickAborted);
+    await endPick(picked, 0, groupName || null, error);
   }
 
   async function ensureCalibrated() {
@@ -2068,6 +2302,7 @@
 
   async function startPicking(groupName) {
     if (!requirePort()) return;
+    if (!requirePickTool()) return;
     if (!(await ensureCalibrated())) return;
 
     if (scanEach) {
@@ -2116,7 +2351,9 @@
     pickAborted = true;
     pickStopBtn.disabled = true;
     setProgress('Stopping...');
-    cmdPump(0);
+    runPickTool('off').catch(function (e) {
+      ExtensionAPI.showNotification(e.message, 'error');
+    });
   });
 
   updatePickUI();

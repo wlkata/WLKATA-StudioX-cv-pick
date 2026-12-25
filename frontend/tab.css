@@ -144,6 +144,7 @@
 /* ---- settings panel ---- */
 .cvpick-settings {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: 12px;
   margin-top: 10px;
@@ -154,8 +155,7 @@
   flex-shrink: 0;
 }
 .cvpick-settings-main {
-  flex: 1;
-  min-width: 0;
+  flex: 1 0 auto;
 }
 .cvpick-settings .cvpick-section-title {
   margin-bottom: 6px;
@@ -209,6 +209,7 @@
   font-weight: 600;
   cursor: pointer;
   line-height: 1.2;
+  white-space: nowrap;
 }
 .cvpick-scan-btn.active {
   background: var(--accent, #2196F3);
@@ -743,15 +744,25 @@
 .cvpick-jog-step-input.custom-active {
   border-color: var(--accent, #2196F3);
 }
-.cvpick-jog-pump-row {
+.cvpick-effector-note {
+  margin: 0 0 8px;
+  font-size: 11px;
+  color: var(--text-secondary, #666);
+}
+.cvpick-effector-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
-.cvpick-pump-btn {
+.cvpick-effector-btn {
   padding: 3px 8px;
   font-size: 11px;
 }
-.cvpick-pump-btn.pump-active {
+.cvpick-effector-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.cvpick-effector-btn.active {
   background: var(--accent, #2196F3);
   color: #fff;
   border-color: var(--accent, #2196F3);
